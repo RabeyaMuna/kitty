@@ -2,16 +2,98 @@
 # License: GPLv3 Copyright: 2024, Kovid Goyal <kovid at kovidgoyal.net>
 
 import json
+import os
 import posixpath
+import re
+import subprocess
 import sys
-from collections import namedtuple
+from collections import defaultdict, namedtuple
 from datetime import datetime
 from enum import Enum
 from functools import cached_property
-from typing import IO, List, Mapping, Optional
+from typing import IO, Mapping, Optional
 
 Frame = namedtuple('Frame', 'image_name image_base image_offset symbol symbol_offset')
 Register = namedtuple('Register', 'name value')
+
+# Cache mapping filename (basename) -> absolute path, built once on first use.
+_build_file_cache: Optional[dict[str, str]] = None
+
+
+def _build_filename_cache() -> dict[str, str]:
+    """Walk the repo build tree and map each filename to its absolute path.
+
+    The script lives at <repo>/.github/workflows/, so the repo root is two
+    levels up. We scan the whole repo tree so we find both in-tree build
+    artefacts (e.g. kitty/fast_data_types.so) and those under build/.
+    """
+    cache: dict[str, str] = {}
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    for dirpath, _dirnames, filenames in os.walk(repo_root):
+        for fname in filenames:
+            # Keep the first occurrence (shallowest path wins).
+            if fname not in cache:
+                cache[fname] = os.path.join(dirpath, fname)
+    return cache
+
+
+def _resolve_image_path(image_path: str) -> str:
+    """Return the real filesystem path for *image_path*.
+
+    Crash reports on macOS redact parts of paths for privacy, replacing
+    directory components with ``*`` (e.g. ``/Users/USER/*/fast_data_types.so``).
+    These are *not* glob patterns — the ``*`` is a literal privacy placeholder.
+    When such a path is detected, look up the basename in the build-file cache.
+    """
+    if '*' not in image_path and '?' not in image_path:
+        return image_path
+
+    global _build_file_cache
+    if _build_file_cache is None:
+        _build_file_cache = _build_filename_cache()
+
+    basename = os.path.basename(image_path)
+    return _build_file_cache.get(basename, image_path)
+
+
+def _get_source_locations(frames: list[Frame]) -> dict[int, str]:
+    """Use atos to look up source file and line number for each frame.
+
+    Returns a mapping of frame index -> 'source_file:line_number' string.
+    Only frames with a known image path and base address are processed.
+    """
+    # Group frames by (image_path, load_address) so we can batch atos calls.
+    by_image: dict[tuple[str, int], list[tuple[int, int]]] = defaultdict(list)  # (path, base) -> [(address, frame_idx)]
+    for i, frame in enumerate(frames):
+        if frame.image_name and frame.image_base is not None and frame.image_offset is not None:
+            addr = frame.image_base + frame.image_offset
+            by_image[(frame.image_name, frame.image_base)].append((addr, i))
+
+    result: dict[int, str] = {}
+    for (image_path, load_addr), addr_frame_pairs in by_image.items():
+        addresses = [addr for addr, _ in addr_frame_pairs]
+        frame_indices = [idx for _, idx in addr_frame_pairs]
+        # Paths in crash reports may have privacy-redacted components (e.g.
+        # /Users/USER/*/fast_data_types.so). Resolve to a real path using the
+        # cached build-file index before passing to atos.
+        resolved_path = _resolve_image_path(image_path)
+        try:
+            cmd = ['atos', '-o', resolved_path, '-l', hex(load_addr)] + [hex(a) for a in addresses]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if proc.returncode == 0:
+                lines = proc.stdout.splitlines()
+                for frame_idx, line in zip(frame_indices, lines):
+                    # atos output: "func_name (in binary) (source_file:line)"
+                    # Extract the trailing "(file:line)" part. Use [^:]+ for the
+                    # file portion since colons in filenames are rare/invalid on
+                    # macOS, and this avoids false-matches with parentheses in paths.
+                    m = re.search(r'\(([^:()]+:\d+)\)\s*$', line)
+                    if m:
+                        result[frame_idx] = m.group(1)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return result
 
 
 def surround(x: str, start: int, end: int) -> str:
@@ -203,7 +285,7 @@ class CrashReportBase:
         self._data = data
         self._parse()
 
-    def _parse(self):
+    def _parse(self) -> None:
         self._is_json = False
         try:
             modified_data = self._data
@@ -225,7 +307,7 @@ class CrashReportBase:
         return self._metadata['bug_type']
 
     @cached_property
-    def incident_id(self):
+    def incident_id(self) -> str:
         return self._metadata.get('incident_id')
 
     @cached_property
@@ -269,7 +351,7 @@ class UserModeCrashReport(CrashReportBase):
             return int(self._parse_field('Triggered by Thread'))
 
     @cached_property
-    def frames(self) -> List[Frame]:
+    def frames(self) -> list[Frame]:
         result = []
         if self._is_json:
             thread_index = self.faulting_thread
@@ -277,8 +359,14 @@ class UserModeCrashReport(CrashReportBase):
             for frame in self._data['threads'][thread_index]['frames']:
                 image = images[frame['imageIndex']]
                 result.append(
-                    Frame(image_name=image.get('path'), image_base=image.get('base'), symbol=frame.get('symbol'),
-                          image_offset=frame.get('imageOffset'), symbol_offset=frame.get('symbolLocation')))
+                    Frame(
+                        image_name=image.get('path'),
+                        image_base=image.get('base'),
+                        symbol=frame.get('symbol'),
+                        image_offset=frame.get('imageOffset'),
+                        symbol_offset=frame.get('symbolLocation'),
+                    )
+                )
         else:
             in_frames = False
             for line in self._data.split('\n'):
@@ -291,12 +379,12 @@ class UserModeCrashReport(CrashReportBase):
                     assert splitted[-2] == '+'
                     image_base = splitted[-3]
                     if image_base.startswith('0x'):
-                        result.append(Frame(image_name=splitted[1], image_base=int(image_base, 16), symbol=None,
-                                            image_offset=int(splitted[-1]), symbol_offset=None))
+                        result.append(
+                            Frame(image_name=splitted[1], image_base=int(image_base, 16), symbol=None, image_offset=int(splitted[-1]), symbol_offset=None)
+                        )
                     else:
                         # symbolicated
-                        result.append(Frame(image_name=splitted[1], image_base=None, symbol=image_base,
-                                            image_offset=None, symbol_offset=int(splitted[-1])))
+                        result.append(Frame(image_name=splitted[1], image_base=None, symbol=image_base, image_offset=None, symbol_offset=int(splitted[-1])))
 
                 if line.startswith(f'Thread {self.faulting_thread} Crashed:'):
                     in_frames = True
@@ -304,7 +392,7 @@ class UserModeCrashReport(CrashReportBase):
         return result
 
     @cached_property
-    def registers(self) -> List[Register]:
+    def registers(self) -> list[Register]:
         result = []
         if self._is_json:
             thread_index = self._data['faultingThread']
@@ -346,7 +434,7 @@ class UserModeCrashReport(CrashReportBase):
         return result
 
     @cached_property
-    def exception_type(self):
+    def exception_type(self) -> str:
         if self._is_json:
             return self._data['exception'].get('type')
         else:
@@ -358,6 +446,31 @@ class UserModeCrashReport(CrashReportBase):
             return self._data['exception'].get('subtype')
         else:
             return self._parse_field('Exception Subtype')
+
+    @cached_property
+    def signal(self) -> Optional[str]:
+        if self._is_json:
+            return self._data['exception'].get('signal')
+        return None
+
+    @cached_property
+    def termination_reason(self) -> Optional[str]:
+        # The termination reason identifies who killed the process, for
+        # example the kernel for code signing failures (namespace CODESIGNING)
+        if self._is_json:
+            t = self._data.get('termination')
+            if not t:
+                return None
+            parts = [f'Namespace {t.get("namespace")}', f'Code {t.get("code")}']
+            if t.get('indicator'):
+                parts.append(str(t['indicator']))
+            if t.get('byProc'):
+                parts.append(f'by process: {t["byProc"]} [{t.get("byPid")}]')
+            ans = ', '.join(parts)
+            if reasons := t.get('reasons'):
+                ans += '\n' + '\n'.join(map(str, reasons))
+            return ans
+        return self._parse_field('Termination Reason')
 
     @cached_property
     def application_specific_information(self) -> Optional[str]:
@@ -393,14 +506,28 @@ class UserModeCrashReport(CrashReportBase):
             result += bold('Exception Subtype: ')
             result += f'{self.exception_subtype}\n'
 
+        if self.signal:
+            result += bold('Signal: ')
+            result += f'{self.signal}\n'
+
+        if self.termination_reason:
+            result += bold('Termination Reason: ')
+            result += f'{self.termination_reason}\n'
+
         if self.application_specific_information:
             result += bold('Application Specific Information: ')
             result += str(self.application_specific_information)
 
         result += '\n'
+        try:
+            registers, frames = self.registers, self.frames
+        except (KeyError, IndexError, TypeError) as e:
+            # Processes killed before they run, for instance on code signing
+            # failures, may not have any thread state
+            return result + f'No thread state available: {e!r}\n'
 
         result += bold('Registers:')
-        for i, register in enumerate(self.registers):
+        for i, register in enumerate(registers):
             if i % 4 == 0:
                 result += '\n'
 
@@ -408,8 +535,9 @@ class UserModeCrashReport(CrashReportBase):
 
         result += '\n\n'
 
+        source_locations = _get_source_locations(frames)
         result += bold('Frames:\n')
-        for frame in self.frames:
+        for i, frame in enumerate(frames):
             image_base = '_HEADER'
             if frame.image_base is not None:
                 image_base = f'0x{frame.image_base:x}'
@@ -418,12 +546,40 @@ class UserModeCrashReport(CrashReportBase):
                 result += f' + 0x{frame.image_offset:x}'
             if frame.symbol is not None:
                 result += f' ({frame.symbol} + 0x{frame.symbol_offset:x})'
+            if i in source_locations:
+                result += f' [{source_locations[i]}]'
             result += '\n'
 
         return result
 
 
-def get_crash_report_from_file(crash_report_file: IO) -> CrashReportBase:
+class JetsamReport(CrashReportBase):
+    def __str__(self) -> str:
+        result = super().__str__()
+        if not self._is_json or not isinstance(self._data, dict):
+            return result + self._data
+        data: dict = self._data
+        page_size = data.get('memoryStatus', {}).get('pageSize') or 16384
+        result += bold('Largest process: ') + f'{data.get("largestProcess")}\n'
+        if stats := data.get('memoryStatus', {}).get('memoryPages'):
+            result += bold('Memory pages: ') + ', '.join(f'{k}={v}' for k, v in stats.items()) + '\n'
+        if cs := data.get('memoryStatus', {}).get('compressorSize'):
+            result += bold('Compressor size: ') + f'{cs * page_size // (1024 * 1024)} MB\n'
+        procs = [p for p in data.get('processes', ()) if isinstance(p, dict)]
+        killed = [p for p in procs if p.get('reason')]
+        if killed:
+            result += bold('Killed processes:\n')
+            for p in killed:
+                result += f'\t{p.get("name")} [{p.get("pid")}] reason: {p.get("reason")} rpages: {p.get("rpages")}\n'
+        procs.sort(key=lambda p: p.get('rpages', 0), reverse=True)
+        result += bold('Processes using the most memory:\n')
+        for p in procs[:15]:
+            mb = p.get('rpages', 0) * page_size // (1024 * 1024)
+            result += f'\t{p.get("name")} [{p.get("pid")}] {mb} MB\n'
+        return result
+
+
+def get_crash_report_from_file(crash_report_file: IO[str]) -> CrashReportBase:
     metadata = json.loads(crash_report_file.readline())
 
     try:
@@ -436,6 +592,9 @@ def get_crash_report_from_file(crash_report_file: IO) -> CrashReportBase:
         BugType.Crash_309: UserModeCrashReport,
         BugType.ExcResourceThreads_327: UserModeCrashReport,
         BugType.ExcResource_385: UserModeCrashReport,
+        BugType.Jetsam_298: JetsamReport,
+        BugType.Jetsam_98: JetsamReport,
+        BugType.LegacyJetsam: JetsamReport,
     }
 
     parser = bug_type_parsers.get(bug_type)
